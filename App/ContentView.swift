@@ -5,7 +5,7 @@ struct ContentView: View {
     @EnvironmentObject var vpn: VPNManager
     @State private var configText: String = ""
     @State private var showLog = false
-    @AppStorage("svpn_config") private var savedConfig: String = ""
+    @AppStorage("svpn_config_v2") private var savedConfig: String = ""
 
     var body: some View {
         NavigationView {

@@ -24,7 +24,7 @@
             "port": 443,
             "forward": false,
             "del": "Host,X-Online-Host",
-            "first": "[M] [H]@dm.wo.com.cn [V]\r\n"
+            "first": "[M] [H]@dm.wo.com.cn [V]\r\nHost: 153.3.236.22\r\nX-T5-Auth: 683556433\r\n"
         }
     }
 }
