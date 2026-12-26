@@ -93,6 +93,22 @@ func parseMSS(_ tcpHeader: [UInt8]) -> UInt16? {
     return nil
 }
 
+
+func parseWScale(_ tcpHeader: [UInt8]) -> Int? {
+    guard tcpHeader.count > 20 else { return nil }
+    var i = 20
+    while i + 1 < tcpHeader.count {
+        let kind = tcpHeader[i]
+        if kind == 0 { break }
+        if kind == 1 { i += 1; continue }
+        let len = Int(tcpHeader[i + 1])
+        if len < 2 || i + len > tcpHeader.count { break }
+        if kind == 3, len == 3 { return Int(tcpHeader[i + 2]) }
+        i += len
+    }
+    return nil
+}
+
 func parseUDP(_ d: [UInt8]) -> ParsedUDP? {
     guard d.count >= 8 else { return nil }
     let srcPort = be16(d, 0)

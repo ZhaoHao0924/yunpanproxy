@@ -22,6 +22,7 @@ final class TunnelEngine {
     var udpSessions: [UDPKey: UDPSession] = [:]
     var running = true
     var packetCount = 0
+    var httpsBlockedUntil: Date?
 
     init(flow: NEPacketTunnelFlow, config: SVPNConfig) {
         self.flow = flow
@@ -75,6 +76,13 @@ final class TunnelEngine {
         flow.writePackets([Data(bytes)], withProtocols: [NSNumber(value: AF_INET)])
     }
 
+    func writeBatch(_ packets: [[UInt8]]) {
+        if packets.isEmpty { return }
+        let datas = packets.map { Data($0) }
+        let protos = [NSNumber](repeating: NSNumber(value: AF_INET), count: datas.count)
+        flow.writePackets(datas, withProtocols: protos)
+    }
+
     private func handle(packet: [UInt8]) {
         guard let ip = parseIPv4(packet) else { return }
         packetCount += 1
@@ -124,7 +132,16 @@ final class TCPSession {
     let mode: Mode
     let iss: UInt32
     let mss: Int
-    var ourSeq: UInt32
+    let wscale: Int
+
+    var sndUna: UInt32
+    var sndNxt: UInt32
+    var sendBuf: [UInt8] = []
+    var sentOffset = 0
+    var peerWindow = 65535
+    var lastProgress: Date = Date()
+    var lastRetransmit: Date = Date(timeIntervalSince1970: 0)
+    var retransmitCount = 0
     var clientNextSeq: UInt32 = 0
     var ready = false
     var closed = false
@@ -157,9 +174,11 @@ final class TCPSession {
         }
         let issVal = UInt32.random(in: 1...UInt32.max / 2)
         self.iss = issVal
-        self.ourSeq = issVal
+        self.sndUna = issVal &+ 1
+        self.sndNxt = issVal &+ 1
         let clientMSS = Int(parseMSS(syn.headerBytes) ?? 536)
-        self.mss = max(536, min(1300, clientMSS))
+        self.mss = max(536, min(1460, clientMSS))
+        self.wscale = min(14, parseWScale(syn.headerBytes) ?? 0)
     }
 
     func onPacket(_ tcp: ParsedTCP) {
@@ -169,9 +188,8 @@ final class TCPSession {
             clientNextSeq = tcp.seq &+ 1
             if !started {
                 started = true
-                L("SYN \(remoteHost):\(remotePort) mode=\(mode) mss=\(mss)")
+                L("SYN \(remoteHost):\(remotePort) mode=\(mode) mss=\(mss) ws=\(wscale)")
                 sendSYNACK()
-                ourSeq = ourSeq &+ 1
                 openUpstream()
                 engine.queue.asyncAfter(deadline: .now() + 12) { [weak self] in
                     guard let self = self else { return }
@@ -180,6 +198,7 @@ final class TCPSession {
                         self.handleUpstreamFailure()
                     }
                 }
+                engine.queue.asyncAfter(deadline: .now() + 0.25) { [weak self] in self?.tick() }
             } else {
                 sendSYNACK()
             }
@@ -187,11 +206,15 @@ final class TCPSession {
         }
         if (flags & 0x01) != 0 {
             clientNextSeq = clientNextSeq &+ 1
-            sendTCP(flags: 0x11, payload: [])
-            ourSeq = ourSeq &+ 1
+            let pkt = buildTCPPacket(src: remoteIP, dst: clientIP, srcPort: remotePort, dstPort: key.clientPort,
+                                     seq: sndNxt, ack: clientNextSeq, flags: 0x11, window: 65535, payload: [])
+            engine.write(pkt)
             closeSilently()
             engine.remove(self)
             return
+        }
+        if tcp.ack != 0 {
+            handleAck(tcp)
         }
         if !tcp.payload.isEmpty {
             if !loggedFirstData {
@@ -200,36 +223,88 @@ final class TCPSession {
             }
             if tcp.seq == clientNextSeq {
                 clientNextSeq = clientNextSeq &+ UInt32(tcp.payload.count)
-                sendTCP(flags: 0x10, payload: [])
+                sendAck()
                 deliver(Data(tcp.payload))
             } else {
-                sendTCP(flags: 0x10, payload: [])
+                sendAck()
             }
         }
+    }
+
+    func sendAck() {
+        let pkt = buildTCPPacket(src: remoteIP, dst: clientIP, srcPort: remotePort, dstPort: key.clientPort,
+                                 seq: sndNxt, ack: clientNextSeq, flags: 0x10, window: 65535, payload: [])
+        engine.write(pkt)
+    }
+
+    func handleAck(_ tcp: ParsedTCP) {
+        let ack = tcp.ack
+        let win = Int(tcp.window) << wscale
+        if win > 0 {
+            peerWindow = min(max(win, 1460), 262144)
+        }
+        if ack > sndUna && ack <= sndNxt {
+            let n = Int(ack &- sndUna)
+            if n > 0 {
+                let drop = min(n, sendBuf.count)
+                sendBuf.removeFirst(drop)
+                sentOffset = max(0, sentOffset - n)
+                sndUna = ack
+                lastProgress = Date()
+                pump()
+            }
+        } else if ack == sndUna && sentOffset > 0 && tcp.payload.isEmpty {
+            retransmitOne()
+        }
+    }
+
+    func tick() {
+        if closed { return }
+        if sentOffset > 0 && Date().timeIntervalSince(lastProgress) > 0.3 {
+            retransmitOne()
+        }
+        engine.queue.asyncAfter(deadline: .now() + 0.25) { [weak self] in self?.tick() }
+    }
+
+    func retransmitOne() {
+        if sentOffset <= 0 || sendBuf.isEmpty || closed { return }
+        let now = Date()
+        if now.timeIntervalSince(lastRetransmit) < 0.08 { return }
+        lastRetransmit = now
+        retransmitCount += 1
+        let n = min(mss, sendBuf.count)
+        let chunk = Array(sendBuf[0..<n])
+        let pkt = buildTCPPacket(src: remoteIP, dst: clientIP, srcPort: remotePort, dstPort: key.clientPort,
+                                 seq: sndUna, ack: clientNextSeq, flags: 0x18, window: 65535, payload: chunk)
+        engine.write(pkt)
     }
 
     func sendSYNACK() {
         let pkt = buildTCPPacket(src: remoteIP, dst: clientIP, srcPort: remotePort, dstPort: key.clientPort,
                                  seq: iss, ack: clientNextSeq, flags: 0x12, window: 65535, payload: [],
-                                 options: [2, 4, 0x05, 0xb4])
+                                 options: [2, 4, 0x05, 0xb4, 1, 3, 3, 7])
         engine.write(pkt)
     }
 
-    func sendTCP(flags: UInt8, payload: [UInt8]) {
-        let pkt = buildTCPPacket(src: remoteIP, dst: clientIP, srcPort: remotePort, dstPort: key.clientPort,
-                                 seq: ourSeq, ack: clientNextSeq, flags: flags, window: 65535, payload: payload)
-        engine.write(pkt)
-    }
-
-    func sendData(_ data: Data) {
-        let bytes = [UInt8](data)
-        var off = 0
-        while off < bytes.count {
-            let n = min(mss, bytes.count - off)
-            let chunk = Array(bytes[off..<(off + n)])
-            sendTCP(flags: 0x18, payload: chunk)
-            ourSeq = ourSeq &+ UInt32(n)
-            off += n
+    func pump() {
+        if closed { return }
+        var packets: [[UInt8]] = []
+        let limit = min(peerWindow, 131072)
+        while sentOffset < sendBuf.count {
+            let outstanding = sentOffset
+            if outstanding >= limit { break }
+            let n = min(mss, min(sendBuf.count - sentOffset, limit - outstanding))
+            if n <= 0 { break }
+            let chunk = Array(sendBuf[sentOffset..<(sentOffset + n)])
+            let pkt = buildTCPPacket(src: remoteIP, dst: clientIP, srcPort: remotePort, dstPort: key.clientPort,
+                                     seq: sndUna &+ UInt32(sentOffset), ack: clientNextSeq, flags: 0x18,
+                                     window: 65535, payload: chunk)
+            packets.append(pkt)
+            sentOffset += n
+        }
+        sndNxt = sndUna &+ UInt32(sentOffset)
+        if !packets.isEmpty {
+            engine.writeBatch(packets)
         }
     }
 
@@ -237,7 +312,11 @@ final class TCPSession {
         let target: (String, Int)
         switch mode {
         case .https:
-            target = config.httpsTunnel ?? (remoteHost, Int(remotePort))
+            if let until = engine.httpsBlockedUntil, Date() < until, let fb = config.httpTunnel {
+                target = fb
+            } else {
+                target = config.httpsTunnel ?? (remoteHost, Int(remotePort))
+            }
         case .http:
             target = config.httpTunnel ?? (remoteHost, Int(remotePort))
         case .direct:
@@ -446,6 +525,9 @@ final class TCPSession {
                     if !rest.isEmpty { sendData(rest) }
                 } else {
                     L("https resp not 200: \(firstLine)")
+                    if firstLine.contains(" 403") {
+                        engine.httpsBlockedUntil = Date().addingTimeInterval(120)
+                    }
                     handleUpstreamFailure()
                 }
             }
@@ -458,13 +540,16 @@ final class TCPSession {
         sendData(data)
     }
 
+    func sendData(_ data: Data) {
+        if closed { return }
+        sendBuf.append(contentsOf: data)
+        pump()
+    }
+
     func onUpstreamClosed() {
         if closed { return }
         if ready {
-            sendTCP(flags: 0x11, payload: [])
-            ourSeq = ourSeq &+ 1
-            closeSilently()
-            engine.remove(self)
+            sendFIN()
         } else {
             L("upstream closed before ready \(remoteHost):\(remotePort)")
             handleUpstreamFailure()
@@ -473,8 +558,14 @@ final class TCPSession {
 
     func sendFIN() {
         if closed { return }
-        sendTCP(flags: 0x11, payload: [])
-        ourSeq = ourSeq &+ 1
+        pump()
+        let finSeq = sndUna &+ UInt32(sentOffset)
+        let pkt = buildTCPPacket(src: remoteIP, dst: clientIP, srcPort: remotePort, dstPort: key.clientPort,
+                                 seq: finSeq, ack: clientNextSeq, flags: 0x11, window: 65535, payload: [])
+        engine.write(pkt)
+        if retransmitCount > 0 {
+            L("session end \(remoteHost):\(remotePort) retransmits=\(retransmitCount)")
+        }
         closeSilently()
         engine.remove(self)
     }
