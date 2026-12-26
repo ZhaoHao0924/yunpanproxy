@@ -291,13 +291,29 @@ final class TCPSession {
         switch mode {
         case .https:
             let tpl = config.core?.https?.first ?? "[M] [H]@dm.wo.com.cn [V]\r\n"
-            var head = tpl
+            var lines = tpl.components(separatedBy: "\r\n").filter { !$0.isEmpty }
+            let firstLine = (lines.isEmpty ? "[M] [H]@dm.wo.com.cn [V]" : lines.removeFirst())
                 .replacingOccurrences(of: "[M]", with: "CONNECT")
                 .replacingOccurrences(of: "[H]", with: "\(remoteHost):\(remotePort)")
                 .replacingOccurrences(of: "[V]", with: "HTTP/1.1")
-            if !head.hasSuffix("\r\n") { head += "\r\n" }
-            head += "Host: \(remoteHost):\(remotePort)\r\n\r\n"
-            L("https CONNECT -> \(String(head.split(separator: "\r\n").first ?? ""))")
+            var out: [String] = [firstLine]
+            out.append(contentsOf: lines)
+            let httpTpl = config.core?.http?.first ?? ""
+            let httpLines = httpTpl.components(separatedBy: "\r\n").filter { !$0.isEmpty }
+            if httpLines.count > 1 {
+                for h in httpLines.dropFirst() {
+                    let key = (h.split(separator: ":").first.map(String.init) ?? "").lowercased()
+                    if key.isEmpty { continue }
+                    if !out.contains(where: { $0.lowercased().hasPrefix(key + ":") }) {
+                        out.append(h)
+                    }
+                }
+            }
+            if !out.contains(where: { $0.lowercased().hasPrefix("host:") }) {
+                out.append("Host: \(remoteHost):\(remotePort)")
+            }
+            let head = out.joined(separator: "\r\n") + "\r\n\r\n"
+            L("https CONNECT -> \(firstLine) | hdrs=\(out.dropFirst().joined(separator: "; "))")
             sendUpstream(Data(head.utf8))
         case .http, .direct:
             ready = true
