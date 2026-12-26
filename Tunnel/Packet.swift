@@ -13,6 +13,7 @@ struct ParsedTCP {
     let seq: UInt32
     let ack: UInt32
     let flags: UInt8
+    let window: UInt16
     let payload: [UInt8]
     let headerBytes: [UInt8]
 }
@@ -70,10 +71,11 @@ func parseTCP(_ d: [UInt8]) -> ParsedTCP? {
     let dataOff = Int(d[12] >> 4) * 4
     guard dataOff >= 20, dataOff <= d.count else { return nil }
     let flags = d[13]
+    let window = be16(d, 14)
     let payload = Array(d[dataOff...])
     let header = Array(d[0..<dataOff])
     return ParsedTCP(srcPort: srcPort, dstPort: dstPort, seq: seq, ack: ack, flags: flags,
-                     payload: payload, headerBytes: header)
+                     window: window, payload: payload, headerBytes: header)
 }
 
 func parseMSS(_ tcpHeader: [UInt8]) -> UInt16? {
