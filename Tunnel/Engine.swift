@@ -129,6 +129,7 @@ final class TCPSession {
     var ready = false
     var closed = false
     var started = false
+    var fallbackTried = false
     var lastActive = Date()
     var conn: NWConnection?
     var pending: [Data] = []
@@ -175,8 +176,8 @@ final class TCPSession {
                 engine.queue.asyncAfter(deadline: .now() + 12) { [weak self] in
                     guard let self = self else { return }
                     if !self.ready && !self.closed {
-                        L("timeout waiting upstream \(self.remoteHost):\(self.remotePort) ready=\(self.ready)")
-                        self.sendFIN()
+                        L("timeout waiting upstream \(self.remoteHost):\(self.remotePort)")
+                        self.handleUpstreamFailure()
                     }
                 }
             } else {
@@ -242,22 +243,25 @@ final class TCPSession {
         case .direct:
             target = (remoteHost, Int(remotePort))
         }
+        startUpstream(target)
+    }
+
+    func startUpstream(_ target: (String, Int)) {
+        handshakeBuf = Data()
         let host = NWEndpoint.Host(target.0)
         let port = NWEndpoint.Port(integerLiteral: UInt16(target.1))
         let c = NWConnection(host: host, port: port, using: .tcp)
         conn = c
         c.stateUpdateHandler = { [weak self] state in
-            guard let self = self else { return }
+            guard let self = self, self.conn === c else { return }
             switch state {
             case .ready:
                 self.onUpstreamReady()
             case .failed(let err):
                 L("upstream failed \(target.0):\(target.1) \(err)")
-                self.sendFIN()
+                self.handleUpstreamFailure()
             case .waiting(let err):
                 L("upstream waiting \(target.0):\(target.1) \(err)")
-            case .cancelled:
-                self.closeSilently()
             default:
                 break
             }
@@ -267,8 +271,9 @@ final class TCPSession {
     }
 
     func receiveLoop() {
-        conn?.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, error in
-            guard let self = self else { return }
+        guard let c = conn else { return }
+        c.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, error in
+            guard let self = self, self.conn === c else { return }
             if let d = data, !d.isEmpty {
                 self.onUpstreamData(d)
             }
@@ -299,6 +304,21 @@ final class TCPSession {
             L("upstream ready mode=\(mode) \(remoteHost):\(remotePort)")
             flushPending()
         }
+    }
+
+    func handleUpstreamFailure() {
+        if mode == .https && !fallbackTried, let fb = config.httpTunnel {
+            fallbackTried = true
+            L("https gateway failed, fallback to \(fb.host):\(fb.port)")
+            let old = conn
+            conn = nil
+            old?.cancel()
+            ready = false
+            handshakeBuf = Data()
+            startUpstream(fb)
+            return
+        }
+        sendFIN()
     }
 
     func flushPending() {
@@ -410,7 +430,7 @@ final class TCPSession {
                     if !rest.isEmpty { sendData(rest) }
                 } else {
                     L("https resp not 200: \(firstLine)")
-                    sendFIN()
+                    handleUpstreamFailure()
                 }
             }
             return
@@ -427,13 +447,12 @@ final class TCPSession {
         if ready {
             sendTCP(flags: 0x11, payload: [])
             ourSeq = ourSeq &+ 1
+            closeSilently()
+            engine.remove(self)
         } else {
             L("upstream closed before ready \(remoteHost):\(remotePort)")
-            sendFIN()
-            return
+            handleUpstreamFailure()
         }
-        closeSilently()
-        engine.remove(self)
     }
 
     func sendFIN() {

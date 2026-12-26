@@ -76,6 +76,13 @@ final class VPNManager: ObservableObject {
     }
 
     func fetchLog() {
+        if let c = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: "group.com.zaka.svpndirect"),
+           let s = try? String(contentsOf: c.appendingPathComponent("svpn.log"), encoding: .utf8),
+           !s.isEmpty {
+            let arr = s.components(separatedBy: "\n").filter { !$0.isEmpty }
+            logText = arr.suffix(400).joined(separator: "\n")
+            return
+        }
         guard let session = manager?.connection as? NETunnelProviderSession else {
             logText = "尚未创建 VPN 会话，请先点一次连接"
             return
