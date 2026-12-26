@@ -1,0 +1,30 @@
+﻿{
+    "name": "联通云盘直连",
+    "note": "联通云盘直连",
+    "api": {
+        "use": false,
+        "time": 0,
+        "value": "",
+        "url": ""
+    },
+    "core": {
+        "dns": {
+            "id": "0",
+            "server": "119.29.29.29"
+        },
+        "http": {
+            "ip": "39.98.53.164",
+            "port": 52305,
+            "connect": "",
+            "del": "Host,X-Online-Host,X-T5-Auth",
+            "first": "[M] http://[H][U] [V]\r\nHost: hydownload.pan.wo.cn\r\n"
+        },
+        "https": {
+            "ip": "220.181.7.1",
+            "port": 443,
+            "forward": false,
+            "del": "Host,X-Online-Host",
+            "first": "[M] [H]@dm.wo.com.cn [V]\r\n"
+        }
+    }
+}
