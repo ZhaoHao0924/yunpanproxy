@@ -151,7 +151,8 @@ final class TCPSession {
     var conn: NWConnection?
     var pending: [Data] = []
     var httpHeadBuf = Data()
-    var httpRewritten = false
+    var httpBodyRemaining: Int? = nil
+    var httpRawMode = false
     var handshakeBuf = Data()
     var loggedFirstData = false
     var loggedFirstResp = false
@@ -429,25 +430,63 @@ final class TCPSession {
         }
         switch mode {
         case .http:
-            if !httpRewritten {
-                httpHeadBuf.append(data)
-                if let range = httpHeadBuf.range(of: Data("\r\n\r\n".utf8)) {
-                    let head = httpHeadBuf.subdata(in: 0..<range.upperBound)
-                    let rest = httpHeadBuf.subdata(in: range.upperBound..<httpHeadBuf.count)
-                    httpRewritten = true
-                    httpHeadBuf = Data()
-                    let rewritten = rewriteHTTPHead(head)
-                    if let firstLine = String(data: rewritten, encoding: .isoLatin1)?.components(separatedBy: "\r\n").first {
-                        L("http rewrite -> \(firstLine)")
-                    }
-                    sendUpstream(rewritten + rest)
-                }
-            } else {
-                sendUpstream(data)
-            }
+            feedHTTP(data)
         case .https, .direct:
             sendUpstream(data)
         }
+    }
+
+    func feedHTTP(_ data: Data) {
+        var input = data
+        while !input.isEmpty && !closed {
+            if httpRawMode {
+                sendUpstream(input)
+                return
+            }
+            if let remaining = httpBodyRemaining {
+                let n = min(remaining, input.count)
+                sendUpstream(input.prefix(n))
+                input = Data(input.dropFirst(n))
+                let rem = remaining - n
+                httpBodyRemaining = rem > 0 ? rem : nil
+                continue
+            }
+            httpHeadBuf.append(input)
+            input = Data()
+            guard let range = httpHeadBuf.range(of: Data("\r\n\r\n".utf8)) else { return }
+            let head = httpHeadBuf.subdata(in: 0..<range.upperBound)
+            let rest = httpHeadBuf.subdata(in: range.upperBound..<httpHeadBuf.count)
+            httpHeadBuf = Data()
+            let cl = contentLength(of: head)
+            let chunked = headLowerString(head).contains("transfer-encoding:") && headLowerString(head).contains("chunked")
+            let rewritten = rewriteHTTPHead(head)
+            if let firstLine = String(data: rewritten, encoding: .isoLatin1)?.components(separatedBy: "\r\n").first {
+                L("http rewrite -> \(firstLine) cl=\(cl.map(String.init) ?? "-")")
+            }
+            sendUpstream(rewritten)
+            if chunked && cl == nil {
+                httpRawMode = true
+            } else if let c = cl, c > 0 {
+                httpBodyRemaining = c
+            }
+            input = rest
+        }
+    }
+
+    func headLowerString(_ head: Data) -> String {
+        return (String(data: head, encoding: .isoLatin1) ?? "").lowercased()
+    }
+
+    func contentLength(of head: Data) -> Int? {
+        let s = String(data: head, encoding: .isoLatin1) ?? ""
+        for line in s.components(separatedBy: "\r\n") {
+            let low = line.lowercased()
+            if low.hasPrefix("content-length:") {
+                let v = line.dropFirst("content-length:".count).trimmingCharacters(in: .whitespaces)
+                return Int(v)
+            }
+        }
+        return nil
     }
 
     func rewriteHTTPHead(_ head: Data) -> Data {
@@ -502,7 +541,6 @@ final class TCPSession {
         }
         out.append(contentsOf: kept)
         for l in tplLines.dropFirst() { out.append(l) }
-        out.append("Connection: close")
         return Data((out.joined(separator: "\r\n") + "\r\n\r\n").utf8)
     }
 
