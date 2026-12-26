@@ -4,22 +4,24 @@ on:
   push:
   workflow_dispatch:
 
-jobs:
-  probe:
-    runs-on: ubuntu-latest
-    steps:
-      - run: echo probe-ok
+permissions:
+  contents: read
 
+jobs:
   build:
     runs-on: macos-15
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install tools
-        run: brew install xcodegen ldid
+      - name: Show Xcode version
+        run: xcodebuild -version
+
+      - name: Install XcodeGen
+        run: HOMEBREW_NO_REQUIRE_TAP_TRUST=1 brew install xcodegen
 
       - name: Generate Xcode project
-        run: xcodegen generate
+        run: xcodegen generate --spec project.yml
 
       - name: Build
         run: |
@@ -30,16 +32,42 @@ jobs:
 
       - name: Sign and package IPA
         run: |
+          set -euo pipefail
           APP="build/Build/Products/Release-iphoneos/SvpnDirect.app"
-          ls -la "$APP"
-          ldid -SApp/App.entitlements "$APP/SvpnDirect"
-          ldid -STunnel/Tunnel.entitlements "$APP/PlugIns/TunnelExtension.appex/TunnelExtension"
+          test -d "$APP"
+          test -d "$APP/PlugIns/TunnelExtension.appex"
+
+          codesign --force --sign - --timestamp=none \
+            --entitlements Tunnel/Tunnel.entitlements \
+            "$APP/PlugIns/TunnelExtension.appex"
+          codesign --force --sign - --timestamp=none \
+            --entitlements App/App.entitlements \
+            "$APP"
+          codesign --verify --deep --strict "$APP"
+
+          echo "--- app entitlements"
+          codesign -d --entitlements :- --xml "$APP" | tee /tmp/app_ent.plist
+          grep -q "packet-tunnel-provider" /tmp/app_ent.plist
+          echo "--- extension entitlements"
+          codesign -d --entitlements :- --xml "$APP/PlugIns/TunnelExtension.appex" | tee /tmp/ext_ent.plist
+          grep -q "packet-tunnel-provider" /tmp/ext_ent.plist
+
           rm -rf Payload SvpnDirect.ipa
           mkdir Payload
           cp -R "$APP" Payload/
-          zip -qry SvpnDirect.ipa Payload
+          ditto -c -k --sequesterRsrc --keepParent Payload SvpnDirect.ipa
+
+      - name: Validate IPA layout
+        run: |
+          test -f SvpnDirect.ipa
+          unzip -l SvpnDirect.ipa | grep -q 'Payload/SvpnDirect.app/Info.plist'
+          unzip -l SvpnDirect.ipa | grep -q 'Payload/SvpnDirect.app/PlugIns/TunnelExtension.appex/Info.plist'
+          unzip -l SvpnDirect.ipa | grep -q 'Payload/SvpnDirect.app/SvpnDirect'
+          unzip -l SvpnDirect.ipa | grep -q 'Payload/SvpnDirect.app/PlugIns/TunnelExtension.appex/TunnelExtension'
 
       - uses: actions/upload-artifact@v4
         with:
           name: SvpnDirect-ipa
           path: SvpnDirect.ipa
+          if-no-files-found: error
+          retention-days: 30
