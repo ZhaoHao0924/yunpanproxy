@@ -14,6 +14,7 @@ struct ParsedTCP {
     let ack: UInt32
     let flags: UInt8
     let payload: [UInt8]
+    let headerBytes: [UInt8]
 }
 
 struct ParsedUDP {
@@ -70,7 +71,26 @@ func parseTCP(_ d: [UInt8]) -> ParsedTCP? {
     guard dataOff >= 20, dataOff <= d.count else { return nil }
     let flags = d[13]
     let payload = Array(d[dataOff...])
-    return ParsedTCP(srcPort: srcPort, dstPort: dstPort, seq: seq, ack: ack, flags: flags, payload: payload)
+    let header = Array(d[0..<dataOff])
+    return ParsedTCP(srcPort: srcPort, dstPort: dstPort, seq: seq, ack: ack, flags: flags,
+                     payload: payload, headerBytes: header)
+}
+
+func parseMSS(_ tcpHeader: [UInt8]) -> UInt16? {
+    guard tcpHeader.count > 20 else { return nil }
+    var i = 20
+    while i + 1 < tcpHeader.count {
+        let kind = tcpHeader[i]
+        if kind == 0 { break }
+        if kind == 1 { i += 1; continue }
+        let len = Int(tcpHeader[i + 1])
+        if len < 2 || i + len > tcpHeader.count { break }
+        if kind == 2, len == 4 {
+            return UInt16(tcpHeader[i + 2]) << 8 | UInt16(tcpHeader[i + 3])
+        }
+        i += len
+    }
+    return nil
 }
 
 func parseUDP(_ d: [UInt8]) -> ParsedUDP? {
@@ -112,9 +132,9 @@ func buildIPv4(proto: UInt8, src: [UInt8], dst: [UInt8], payload: [UInt8]) -> [U
 
 func buildTCPPacket(src: [UInt8], dst: [UInt8], srcPort: UInt16, dstPort: UInt16,
                     seq: UInt32, ack: UInt32, flags: UInt8, window: UInt16,
-                    payload: [UInt8]) -> [UInt8] {
+                    payload: [UInt8], options: [UInt8] = []) -> [UInt8] {
     var tcp = [UInt8]()
-    tcp.reserveCapacity(20 + payload.count)
+    tcp.reserveCapacity(20 + options.count + payload.count)
     tcp.append(UInt8((srcPort >> 8) & 0xff))
     tcp.append(UInt8(srcPort & 0xff))
     tcp.append(UInt8((dstPort >> 8) & 0xff))
@@ -127,7 +147,8 @@ func buildTCPPacket(src: [UInt8], dst: [UInt8], srcPort: UInt16, dstPort: UInt16
     tcp.append(UInt8((ack >> 16) & 0xff))
     tcp.append(UInt8((ack >> 8) & 0xff))
     tcp.append(UInt8(ack & 0xff))
-    tcp.append(0x50)
+    let headerLen = 20 + options.count
+    tcp.append(UInt8((headerLen / 4) << 4))
     tcp.append(flags)
     tcp.append(UInt8((window >> 8) & 0xff))
     tcp.append(UInt8(window & 0xff))
@@ -135,6 +156,7 @@ func buildTCPPacket(src: [UInt8], dst: [UInt8], srcPort: UInt16, dstPort: UInt16
     tcp.append(0)
     tcp.append(0)
     tcp.append(0)
+    tcp += options
     tcp += payload
     let tlen = UInt16(tcp.count)
     let pseudo = src + dst + [0, 6, UInt8((tlen >> 8) & 0xff), UInt8(tlen & 0xff)]

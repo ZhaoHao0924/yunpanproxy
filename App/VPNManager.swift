@@ -5,6 +5,7 @@ import Combine
 final class VPNManager: ObservableObject {
     @Published var status: NEVPNStatus = .disconnected
     @Published var lastError: String?
+    @Published var logText: String = ""
 
     private var manager: NETunnelProviderManager?
     private var observer: Any?
@@ -72,5 +73,22 @@ final class VPNManager: ObservableObject {
 
     func disconnect() {
         manager?.connection.stopVPNTunnel()
+    }
+
+    func fetchLog() {
+        guard let session = manager?.connection as? NETunnelProviderSession else {
+            logText = "尚未创建 VPN 会话，请先点一次连接"
+            return
+        }
+        do {
+            try session.sendProviderMessage(Data("log".utf8)) { [weak self] data in
+                let s = data.flatMap { String(data: $0, encoding: .utf8) } ?? "(空)"
+                DispatchQueue.main.async {
+                    self?.logText = s.isEmpty ? "(日志为空)" : s
+                }
+            }
+        } catch {
+            logText = "读取日志失败: \(error.localizedDescription)"
+        }
     }
 }
